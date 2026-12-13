@@ -8,13 +8,17 @@ import {
 	accountUrl,
 	type Config,
 	checkDeviceName,
+	clearRuntime,
 	connectorHint,
 	defaultDeviceName,
+	isProcessAlive,
 	loadConfig,
+	loadRuntime,
 	newDeviceId,
 	SERVICE_ENV_JSON,
 	SERVICE_LOG_ENV,
 	saveConfig,
+	saveRuntime,
 } from "./config.ts";
 import { connect, fetchDevices } from "./connection.ts";
 import { findPi, loadPi, piProblem } from "./pi.ts";
@@ -204,6 +208,7 @@ async function start(): Promise<void> {
 		return;
 	}
 	const bridge = new Bridge(config.deviceId, await loadPi(pi));
+	saveRuntime({ pid: process.pid, piVersion: pi.version });
 	log(`使用 Pi ${pi.version}`);
 	let stopping = false;
 	let disconnect: (() => void) | undefined;
@@ -215,6 +220,7 @@ async function start(): Promise<void> {
 		stopping = true;
 		disconnect?.();
 		clearInterval(updateTimer);
+		clearRuntime(process.pid);
 		await bridge.shutdown();
 		process.exit(0);
 	};
@@ -321,12 +327,20 @@ async function status(): Promise<void> {
 	]);
 	const connection = connectionText(devices, config.deviceId);
 	const pi = findPi();
+	const runtime = loadRuntime();
+	const runningPiVersion =
+		runtime && isProcessAlive(runtime.pid) ? runtime.piVersion : undefined;
+	const piStatus =
+		piProblem(pi) ??
+		(pi && runningPiVersion && runningPiVersion !== pi.version
+			? `${pi.version}（运行中进程仍加载 ${runningPiVersion}，运行 pi-bridge service restart 生效）`
+			: pi?.version);
 	const version =
 		latest && isNewer(latest, pkg.version)
 			? `${pkg.version}（可更新到 ${latest}，运行 pi-bridge update）`
 			: pkg.version;
 	console.log(`版本：${version}
-Pi：${piProblem(pi) ?? pi?.version}
+Pi：${piStatus}
 服务地址：${config.server}
 电脑名称：${config.deviceName}
 连接状态：${connection}

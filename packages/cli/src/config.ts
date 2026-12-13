@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import type { DeviceInfo } from "../../server/src/protocol.ts";
@@ -9,8 +9,14 @@ export const JOBS_DIR = join(DATA_DIR, "jobs");
 export const SERVICE_LOG = join(DATA_DIR, "service.log");
 export const SERVICE_ENV_FILE = join(DATA_DIR, "service.env");
 export const SERVICE_ENV_JSON = join(DATA_DIR, "service.env.json");
+export const SERVICE_RUNTIME_JSON = join(DATA_DIR, "runtime.json");
 export const SERVICE_LOG_ENV = "PI_BRIDGE_SERVICE_LOG";
 const CONFIG_PATH = join(DATA_DIR, "config.json");
+
+export interface RuntimeInfo {
+	pid: number;
+	piVersion: string;
+}
 
 export interface Config {
 	server: string;
@@ -32,6 +38,58 @@ export function saveConfig(config: Config): void {
 	writeFileSync(CONFIG_PATH, `${JSON.stringify(config, null, "\t")}\n`, {
 		mode: 0o600,
 	});
+}
+
+export function loadRuntime(
+	path = SERVICE_RUNTIME_JSON,
+): RuntimeInfo | undefined {
+	try {
+		const parsed = JSON.parse(
+			readFileSync(path, "utf8"),
+		) as Partial<RuntimeInfo>;
+		if (
+			typeof parsed.pid === "number" &&
+			Number.isInteger(parsed.pid) &&
+			parsed.pid > 0 &&
+			typeof parsed.piVersion === "string" &&
+			parsed.piVersion.length > 0
+		) {
+			return { pid: parsed.pid, piVersion: parsed.piVersion };
+		}
+		return undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+export function saveRuntime(
+	info: RuntimeInfo,
+	path = SERVICE_RUNTIME_JSON,
+): void {
+	mkdirSync(DATA_DIR, { recursive: true });
+	writeFileSync(path, `${JSON.stringify(info, null, "\t")}\n`, { mode: 0o600 });
+}
+
+export function clearRuntime(
+	expectedPid?: number,
+	path = SERVICE_RUNTIME_JSON,
+): void {
+	if (expectedPid !== undefined) {
+		const current = loadRuntime(path);
+		if (current && current.pid !== expectedPid) {
+			return;
+		}
+	}
+	rmSync(path, { force: true });
+}
+
+export function isProcessAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
 }
 
 export function newDeviceId(): string {

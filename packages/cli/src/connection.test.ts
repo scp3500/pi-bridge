@@ -259,8 +259,8 @@ test("心跳超时后主动关闭连接并触发重连", async () => {
 			},
 			checkDevices: async () => [],
 			retryDelaysMs: [10],
-			pingIntervalMs: 15,
-			deadAfterMs: 25,
+			pingIntervalMs: 20,
+			deadAfterMs: 65,
 		},
 	);
 
@@ -269,8 +269,8 @@ test("心跳超时后主动关闭连接并触发重连", async () => {
 		assert.ok(ws1);
 		ws1.open();
 
-		// 不回复 pong，等待超过 deadAfterMs
-		await sleep(60);
+		// 不回复 pong，等待超过 deadAfterMs（留足 Windows 15.6ms 定时器粒度余量）
+		await sleep(120);
 		assert.equal(ws1.closed, true);
 		assert.ok(ws1.sent.includes("ping"));
 		assert.ok(sockets.length >= 2);

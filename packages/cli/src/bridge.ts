@@ -53,6 +53,14 @@ const JOB_LOG_TTL_MS = 7 * 24 * 60 * 60_000;
 const JOB_LOG_SWEEP_INTERVAL_MS = 24 * 60 * 60_000;
 /** 后台服务单个日志文件的上限，超出后轮转为 .1。 */
 const SERVICE_LOG_MAX_BYTES = 5 * 1024 * 1024;
+/** 复用会话时缓存启动模型解析结果的时长，避免高频 open_session 反复创建临时 AgentSession。 */
+const STARTUP_SELECTION_TTL_MS = 5_000;
+
+interface StartupSelection {
+	model: AgentSession["model"];
+	thinkingLevel: ThinkingLevel;
+	modelRuntime: AgentSession["modelRuntime"];
+}
 
 interface Session {
 	id: string;
@@ -62,6 +70,8 @@ interface Session {
 	contextFiles: string[];
 	lastUsed: number;
 	jobs: Set<string>;
+	startupCache?: { value: StartupSelection; expiresAt: number };
+	pendingStartup?: Promise<StartupSelection>;
 }
 
 interface Job {
@@ -259,35 +269,52 @@ export class Bridge {
 		return describeSession(session, startup);
 	}
 
-	private async resolveStartupSelection(session: Session): Promise<{
-		model: AgentSession["model"];
-		thinkingLevel: ThinkingLevel;
-		modelRuntime: AgentSession["modelRuntime"];
-	}> {
-		const { sdk } = this.pi;
-		const { cwd, pi } = session;
-		await pi.modelRuntime.refresh({ allowNetwork: false });
-		// 让 SDK 按最新设置解析启动模型，继续使用工作会话已注册的模型提供商。
-		const { session: startup } = await sdk.createAgentSession({
-			cwd,
-			modelRuntime: pi.modelRuntime,
-			resourceLoader: new sdk.DefaultResourceLoader({
-				cwd,
-				agentDir: sdk.getAgentDir(),
-				noExtensions: true,
-			}),
-			sessionManager: sdk.SessionManager.inMemory(cwd),
-			noTools: "all",
-		});
-		try {
-			return {
-				model: startup.model,
-				thinkingLevel: startup.thinkingLevel,
-				modelRuntime: startup.modelRuntime,
-			};
-		} finally {
-			startup.dispose();
+	private async resolveStartupSelection(
+		session: Session,
+	): Promise<StartupSelection> {
+		if (session.startupCache && Date.now() < session.startupCache.expiresAt) {
+			return session.startupCache.value;
 		}
+		if (session.pendingStartup) {
+			return session.pendingStartup;
+		}
+		const pending = (async (): Promise<StartupSelection> => {
+			const { sdk } = this.pi;
+			const { cwd, pi } = session;
+			await pi.modelRuntime.refresh({ allowNetwork: false });
+			// 让 SDK 按最新设置解析启动模型，继续使用工作会话已注册的模型提供商。
+			const { session: startup } = await sdk.createAgentSession({
+				cwd,
+				modelRuntime: pi.modelRuntime,
+				resourceLoader: new sdk.DefaultResourceLoader({
+					cwd,
+					agentDir: sdk.getAgentDir(),
+					noExtensions: true,
+				}),
+				sessionManager: sdk.SessionManager.inMemory(cwd),
+				noTools: "all",
+			});
+			try {
+				const value: StartupSelection = {
+					model: startup.model,
+					thinkingLevel: startup.thinkingLevel,
+					modelRuntime: startup.modelRuntime,
+				};
+				session.startupCache = {
+					value,
+					expiresAt: Date.now() + STARTUP_SELECTION_TTL_MS,
+				};
+				return value;
+			} finally {
+				startup.dispose();
+			}
+		})().finally(() => {
+			if (session.pendingStartup === pending) {
+				session.pendingStartup = undefined;
+			}
+		});
+		session.pendingStartup = pending;
+		return pending;
 	}
 
 	private async createPiSession(cwd: string): Promise<AgentSession> {
@@ -596,13 +623,18 @@ export class Bridge {
 		input: { command: string },
 	): Promise<void> {
 		const runner = job.session.pi.extensionRunner;
+		const hasToolResult = runner.hasHandlers("tool_result");
+		const hasExecEnd = runner.hasHandlers("tool_execution_end");
+		if (!hasToolResult && !hasExecEnd) {
+			return;
+		}
 		const output = readLog(job.logPath, 0, job.written, true).text;
 		const result = {
 			content: [{ type: "text" as const, text: output }],
 			details: undefined,
 		};
 		const isError = job.exitCode !== 0;
-		if (runner.hasHandlers("tool_result")) {
+		if (hasToolResult) {
 			await runner.emitToolResult({
 				type: "tool_result",
 				toolName: "bash",
@@ -612,14 +644,16 @@ export class Bridge {
 				isError,
 			});
 		}
-		await runner.emit({
-			type: "tool_execution_end",
-			toolCallId: job.id,
-			toolName: "bash",
-			result,
-			isError,
-			durationMs: Date.now() - job.startedAt,
-		});
+		if (hasExecEnd) {
+			await runner.emit({
+				type: "tool_execution_end",
+				toolCallId: job.id,
+				toolName: "bash",
+				result,
+				isError,
+				durationMs: Date.now() - job.startedAt,
+			});
+		}
 	}
 
 	private call({
@@ -1126,25 +1160,44 @@ function describe(request: Request): string {
 	}
 }
 
+let logDirReady = false;
+let serviceLogBytes: number | undefined;
+
 export function log(message: string): void {
-	const line = `[${new Date().toLocaleString()}] ${message}`;
+	const entry = `[${new Date().toLocaleString()}] ${message}\n`;
 	if (process.env[SERVICE_LOG_ENV] === "1") {
 		try {
-			mkdirSync(DATA_DIR, { recursive: true });
-			try {
-				if (statSync(SERVICE_LOG).size >= SERVICE_LOG_MAX_BYTES) {
-					renameSync(SERVICE_LOG, `${SERVICE_LOG}.1`);
-				}
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-					throw error;
+			if (!logDirReady) {
+				mkdirSync(DATA_DIR, { recursive: true });
+				logDirReady = true;
+			}
+			if (
+				serviceLogBytes === undefined ||
+				serviceLogBytes >= SERVICE_LOG_MAX_BYTES
+			) {
+				try {
+					const size = statSync(SERVICE_LOG).size;
+					if (size >= SERVICE_LOG_MAX_BYTES) {
+						renameSync(SERVICE_LOG, `${SERVICE_LOG}.1`);
+						serviceLogBytes = 0;
+					} else {
+						serviceLogBytes = size;
+					}
+				} catch (error) {
+					if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+						throw error;
+					}
+					serviceLogBytes = 0;
 				}
 			}
-			appendFileSync(SERVICE_LOG, `${line}\n`, { mode: 0o600 });
+			appendFileSync(SERVICE_LOG, entry, { mode: 0o600 });
+			serviceLogBytes += Buffer.byteLength(entry);
 			return;
 		} catch {
-			// 日志目录不可写或文件被占用时回退到标准输出
+			// 日志目录不可写或文件被占用时重置缓存并回退到标准输出
+			logDirReady = false;
+			serviceLogBytes = undefined;
 		}
 	}
-	console.log(line);
+	console.log(entry.slice(0, -1));
 }
