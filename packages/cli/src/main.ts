@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 import { existsSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
+import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import pkg from "../package.json" with { type: "json" };
 import { Bridge, log } from "./bridge.ts";
@@ -20,7 +23,7 @@ import {
 	saveConfig,
 	saveRuntime,
 } from "./config.ts";
-import { connect, fetchDevices } from "./connection.ts";
+import { type ConnectOptions, connect, fetchDevices } from "./connection.ts";
 import { findPi, loadPi, piProblem } from "./pi.ts";
 import {
 	installService,
@@ -207,7 +210,30 @@ async function start(): Promise<void> {
 		process.exitCode = 1;
 		return;
 	}
-	const bridge = new Bridge(config.deviceId, await loadPi(pi));
+	const loadedPi = await loadPi(pi);
+	const connectionOptions: ConnectOptions = {};
+	const proxy = process.env.PI_BRIDGE_PROXY?.trim();
+	if (
+		proxy ||
+		process.env.HTTPS_PROXY ||
+		process.env.https_proxy ||
+		process.env.HTTP_PROXY ||
+		process.env.http_proxy
+	) {
+		// SDK imports can replace the global dispatcher. Bind bridge traffic explicitly.
+		const requirePi = createRequire(join(pi.dir, "package.json"));
+		const undici = await import(
+			pathToFileURL(requirePi.resolve("undici")).href
+		);
+		const dispatcher = new undici.EnvHttpProxyAgent(
+			proxy ? { httpProxy: proxy, httpsProxy: proxy } : {},
+		);
+		globalThis.fetch = (input, init) =>
+			undici.fetch(input, { ...init, dispatcher });
+		connectionOptions.createSocket = (url) =>
+			new undici.WebSocket(url, { dispatcher });
+	}
+	const bridge = new Bridge(config.deviceId, loadedPi);
 	saveRuntime({ pid: process.pid, piVersion: pi.version });
 	log(`使用 Pi ${pi.version}`);
 	let stopping = false;
@@ -229,7 +255,7 @@ async function start(): Promise<void> {
 	if (process.platform !== "win32") {
 		process.on("SIGHUP", stop);
 	}
-	disconnect = connect(config, bridge, stop);
+	disconnect = connect(config, bridge, stop, connectionOptions);
 	void notifyUpdate();
 	updateTimer = setInterval(notifyUpdate, UPDATE_CHECK_INTERVAL_MS);
 }
