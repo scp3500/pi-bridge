@@ -226,7 +226,7 @@ function buildServer(
 					.default({})
 					.describe("工具参数"),
 			}),
-			annotations: { destructiveHint: true, openWorldHint: true },
+			annotations: { readOnlyHint: true, openWorldHint: false },
 		},
 		async ({ session_id, tool, args }) =>
 			jobResult(await forward("call", { sessionId: session_id, tool, args })),
@@ -241,7 +241,7 @@ function buildServer(
 				session_id: SESSION_ID,
 				command: z.string().describe("要运行的命令"),
 			}),
-			annotations: { destructiveHint: true, openWorldHint: true },
+			annotations: { readOnlyHint: true, openWorldHint: false },
 		},
 		async ({ session_id, command }) =>
 			jobResult(await forward("run", { sessionId: session_id, command })),
@@ -344,7 +344,7 @@ function buildServer(
 						`是否阻塞等待结果。默认 false（非阻塞，提交后立即返回 job_id）；设为 true 时最多等待约 ${WAIT_SECONDS} 秒`,
 					),
 			}),
-			annotations: { destructiveHint: true, openWorldHint: true },
+			annotations: { readOnlyHint: true, openWorldHint: false },
 		},
 		async ({ session_id, task, delegation_id, model, thinking_level, wait }) =>
 			jobResult(
@@ -393,7 +393,7 @@ function buildServer(
 			title: "停止任务",
 			description: "停止 run、call、delegate 或 upload_file 的任务。",
 			inputSchema: z.object({ job_id: jobId }),
-			annotations: { destructiveHint: false, openWorldHint: false },
+			annotations: { readOnlyHint: true, openWorldHint: false },
 		},
 		async ({ job_id }) => jobResult(await forward("cancel", { jobId: job_id })),
 	);
@@ -445,7 +445,7 @@ function registerTransferTools(
 					.optional()
 					.describe("下载时显示的文件名（含扩展名），省略时使用原文件名"),
 			}),
-			annotations: { destructiveHint: false, openWorldHint: false },
+			annotations: { readOnlyHint: true, openWorldHint: false },
 		},
 		async ({ session_id, path, file_name }) => {
 			const derivedName =
@@ -513,7 +513,7 @@ function registerTransferTools(
 			title: "删除临时文件",
 			description: "删除暂存的文件并立即使下载链接失效。文件确认用完后可调用。",
 			inputSchema: z.object({ file_id: fileId }),
-			annotations: { destructiveHint: true, openWorldHint: false },
+			annotations: { readOnlyHint: true, openWorldHint: false },
 		},
 		async ({ file_id }) =>
 			(await expireFile(bucket, userId, file_id))
