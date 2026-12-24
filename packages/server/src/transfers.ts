@@ -1,11 +1,20 @@
 import { jsonError, notFound } from "./http.ts";
 import { hashToken, newToken, randomId, registryOf, toHex } from "./stubs.ts";
 
-const TRANSFER_MAX_BYTES = 50_000_000;
+const TRANSFER_MAX_BYTES = 25_000_000;
 export const TRANSFER_ID_PATTERN = /^[a-f0-9]{32}$/;
 const TOKEN_TTL_MS = 10 * 60_000;
 const FILE_TTL_MS = 24 * 60 * 60_000;
 const encoder = new TextEncoder();
+
+interface TransferMetadata {
+	userId: string;
+	fileName: string;
+	uploadedAt: number;
+	size?: number;
+	tokenHash?: string;
+	downloadSecret?: string;
+}
 
 function objectKey(fileId: string): string {
 	return `transfers/${fileId}`;
@@ -17,8 +26,20 @@ function fileUrl(origin: string, fileId: string): URL {
 	return url;
 }
 
+async function readMetadata(
+	kv: KVNamespace,
+	key: string,
+): Promise<TransferMetadata | null> {
+	const { value, metadata } = await kv.getWithMetadata<TransferMetadata>(
+		key,
+		"stream",
+	);
+	await value?.cancel();
+	return metadata;
+}
+
 export async function createUpload(
-	bucket: R2Bucket,
+	kv: KVNamespace,
 	origin: string,
 	userId: string,
 	fileName: string,
@@ -26,18 +47,22 @@ export async function createUpload(
 	const fileId = randomId(16);
 	const token = newToken();
 	const tokenHash = await hashToken(token);
-	// 随机占位内容为上传提供一个只有服务端知道的 ETag。条件写入成功后，
-	// 原令牌的元数据会与占位内容一起消失。并发上传和删除后重放都无法再次写入。
-	const slot = await bucket.put(
-		objectKey(fileId),
-		crypto.getRandomValues(new Uint8Array(32)),
-		{ customMetadata: { userId, fileName, tokenHash } },
-	);
+	const uploadedAt = Date.now();
+	const metadata: TransferMetadata = {
+		userId,
+		fileName,
+		uploadedAt,
+		tokenHash,
+	};
+	await kv.put(objectKey(fileId), new Uint8Array(0), {
+		expirationTtl: Math.ceil(TOKEN_TTL_MS / 1000),
+		metadata,
+	});
 	return {
 		file_id: fileId,
 		upload_url: fileUrl(origin, fileId).href,
 		upload_token: token,
-		expires_at: new Date(slot.uploaded.getTime() + TOKEN_TTL_MS).toISOString(),
+		expires_at: new Date(uploadedAt + TOKEN_TTL_MS).toISOString(),
 		max_bytes: TRANSFER_MAX_BYTES,
 		instructions:
 			"向 upload_url 发 PUT 请求，请求头为 Authorization: Bearer <upload_token> 和 Content-Length: <文件字节数>。请求体直接发送原始文件，例如用 curl --upload-file <文件路径>（Windows PowerShell 请使用 curl.exe --upload-file <文件路径>）并加上 Authorization 请求头。上传成功后从 JSON 响应取 download_url。请勿把上传令牌转发给接收方。",
@@ -45,54 +70,54 @@ export async function createUpload(
 }
 
 export async function getDownloadLink(
-	bucket: R2Bucket,
+	kv: KVNamespace,
 	origin: string,
 	userId: string,
 	fileId: string,
 ) {
-	const file = await bucket.head(objectKey(fileId));
-	const secret = file?.customMetadata?.downloadSecret;
+	const meta = await readMetadata(kv, objectKey(fileId));
+	const secret = meta?.downloadSecret;
 	if (
-		!file ||
+		!meta ||
 		!secret ||
-		file.customMetadata?.userId !== userId ||
-		fileExpiresAt(file) <= Date.now()
+		meta.userId !== userId ||
+		fileExpiresAt(meta.uploadedAt) <= Date.now()
 	) {
 		return undefined;
 	}
-	return downloadLink(origin, fileId, file, secret);
+	return downloadLink(origin, fileId, meta.uploadedAt, secret);
 }
 
 export async function expireFile(
-	bucket: R2Bucket,
+	kv: KVNamespace,
 	userId: string,
 	fileId: string,
 ): Promise<boolean> {
 	const key = objectKey(fileId);
-	const file = await bucket.head(key);
-	if (file?.customMetadata?.userId !== userId) {
+	const meta = await readMetadata(kv, key);
+	if (meta?.userId !== userId) {
 		return false;
 	}
-	await bucket.delete(key);
+	await kv.delete(key);
 	return true;
 }
 
 /** 仅删除尚未完成上传的占位槽，避免误删已经上传完成的文件。 */
 export async function expireUploadSlot(
-	bucket: R2Bucket,
+	kv: KVNamespace,
 	userId: string,
 	fileId: string,
 ): Promise<boolean> {
 	const key = objectKey(fileId);
-	const file = await bucket.head(key);
+	const meta = await readMetadata(kv, key);
 	if (
-		file?.customMetadata?.userId !== userId ||
-		!file.customMetadata?.tokenHash ||
-		file.customMetadata?.downloadSecret
+		meta?.userId !== userId ||
+		!meta.tokenHash ||
+		meta.downloadSecret
 	) {
 		return false;
 	}
-	await bucket.delete(key);
+	await kv.delete(key);
 	return true;
 }
 
@@ -131,15 +156,17 @@ async function upload(
 		return jsonError("请提供上传令牌", 401);
 	}
 	const key = objectKey(fileId);
-	const bucket = env.TRANSFER_FILES;
-	const slot = await bucket.head(key);
-	const { userId, fileName, tokenHash } = slot?.customMetadata ?? {};
+	const kv = env.TRANSFER_FILES;
+	const slot = await readMetadata(kv, key);
+	const { userId, fileName, tokenHash, downloadSecret: existingSecret } =
+		slot ?? {};
 	if (
 		!slot ||
 		!userId ||
 		!fileName ||
 		!tokenHash ||
-		slot.uploaded.getTime() + TOKEN_TTL_MS <= Date.now() ||
+		existingSecret ||
+		slot.uploadedAt + TOKEN_TTL_MS <= Date.now() ||
 		(await hashToken(token)) !== tokenHash ||
 		!(await registryOf(env).isActiveUser(userId))
 	) {
@@ -151,26 +178,38 @@ async function upload(
 	}
 	if (Number(contentLength) > TRANSFER_MAX_BYTES) {
 		return jsonError(
-			`文件超过 ${TRANSFER_MAX_BYTES / 1_000_000} MB，请缩小文件后重试`,
+			`文件超过 ${TRANSFER_MAX_BYTES / 1_000_000} MB，请改走 QQ 发送或缩小文件后重试`,
 			413,
 		);
 	}
-	const downloadSecret = newToken();
-	const file = await bucket.put(key, request.body, {
-		onlyIf: { etagMatches: slot.etag },
-		customMetadata: { userId, fileName, downloadSecret },
-	});
-	if (!file) {
-		return jsonError("上传令牌已失效，请重新申请上传", 409);
+	const body = await request.arrayBuffer();
+	if (body.byteLength > TRANSFER_MAX_BYTES) {
+		return jsonError(
+			`文件超过 ${TRANSFER_MAX_BYTES / 1_000_000} MB，请改走 QQ 发送或缩小文件后重试`,
+			413,
+		);
 	}
+	const uploadedAt = Date.now();
+	const downloadSecret = newToken();
+	const metadata: TransferMetadata = {
+		userId,
+		fileName,
+		uploadedAt,
+		size: body.byteLength,
+		downloadSecret,
+	};
+	await kv.put(key, body, {
+		expirationTtl: Math.ceil(FILE_TTL_MS / 1000),
+		metadata,
+	});
 	return Response.json(
-		await downloadLink(origin, fileId, file, downloadSecret),
+		await downloadLink(origin, fileId, uploadedAt, downloadSecret),
 		{ status: 201, headers: { "Cache-Control": "no-store" } },
 	);
 }
 
-function fileExpiresAt(file: R2Object): number {
-	return file.uploaded.getTime() + FILE_TTL_MS;
+function fileExpiresAt(uploadedAt: number): number {
+	return uploadedAt + FILE_TTL_MS;
 }
 
 async function signDownload(secret: string, expires: string): Promise<string> {
@@ -192,10 +231,10 @@ async function signDownload(secret: string, expires: string): Promise<string> {
 async function downloadLink(
 	origin: string,
 	fileId: string,
-	file: R2Object,
+	uploadedAt: number,
 	secret: string,
 ) {
-	const fileExpiry = fileExpiresAt(file);
+	const fileExpiry = fileExpiresAt(uploadedAt);
 	const expires = Math.min(Date.now() + TOKEN_TTL_MS, fileExpiry);
 	const url = fileUrl(origin, fileId);
 	url.searchParams.set("expires", String(expires));
@@ -224,37 +263,37 @@ async function download(env: Env, url: URL, fileId: string): Promise<Response> {
 		return notFound();
 	}
 	const key = objectKey(fileId);
-	const bucket = env.TRANSFER_FILES;
-	const meta = await bucket.head(key);
-	const { userId, downloadSecret: secret } = meta?.customMetadata ?? {};
+	const kv = env.TRANSFER_FILES;
+	const { value, metadata } = await kv.getWithMetadata<TransferMetadata>(
+		key,
+		"stream",
+	);
+	const { userId, downloadSecret: secret } = metadata ?? {};
 	if (
-		!meta ||
+		!value ||
+		!metadata ||
 		!userId ||
 		!secret ||
-		fileExpiresAt(meta) <= Date.now() ||
+		fileExpiresAt(metadata.uploadedAt) <= Date.now() ||
 		!crypto.subtle.timingSafeEqual(
 			encoder.encode(signature),
 			encoder.encode(await signDownload(secret, expires)),
 		) ||
 		!(await registryOf(env).isActiveUser(userId))
 	) {
+		await value?.cancel();
 		return notFound();
 	}
-	const file = await bucket.get(key);
-	if (!file) {
-		return notFound();
+	const headers: Record<string, string> = {
+		"Cache-Control": "private, no-store",
+		"Content-Type": "application/octet-stream",
+		"Content-Disposition": attachmentName(metadata.fileName ?? "download"),
+		"X-Content-Type-Options": "nosniff",
+	};
+	if (metadata.size !== undefined) {
+		headers["Content-Length"] = String(metadata.size);
 	}
-	return new Response(file.body, {
-		headers: {
-			"Cache-Control": "private, no-store",
-			"Content-Length": String(file.size),
-			"Content-Type": "application/octet-stream",
-			"Content-Disposition": attachmentName(
-				file.customMetadata?.fileName ?? "download",
-			),
-			"X-Content-Type-Options": "nosniff",
-		},
-	});
+	return new Response(value, { headers });
 }
 
 function attachmentName(name: string): string {

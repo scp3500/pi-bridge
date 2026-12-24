@@ -3,7 +3,7 @@
 // Runtime types generated with workerd@1.20261117.1 2026-11-17 global_fetch_strictly_public
 interface __BaseEnv_Env {
 	OAUTH_KV: KVNamespace;
-	TRANSFER_FILES: R2Bucket;
+	TRANSFER_FILES: KVNamespace;
 	EMAIL: SendEmail;
 	ADMIN_KEY: string;
 	REGISTRY: DurableObjectNamespace<import("./src/index").Registry>;

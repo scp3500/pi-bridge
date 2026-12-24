@@ -413,7 +413,7 @@ function registerTransferTools(
 	server: McpServer,
 	hub: DurableObjectStub<UserHub>,
 	connectorId: string,
-	bucket: R2Bucket,
+	bucket: KVNamespace,
 	origin: string,
 	userId: string,
 ): void {
@@ -426,7 +426,7 @@ function registerTransferTools(
 		"upload_file",
 		{
 			title: "上传本机文件",
-			description: `将会话对应电脑上的本地文件上传到临时存储并返回下载链接（最大 50 MB，链接 10 分钟有效，文件保留 24 小时）。最多等待约 ${WAIT_SECONDS} 秒，未完成时返回 job_id，用 wait 查看结果或用 cancel 停止。`,
+			description: `将会话对应电脑上的本地文件上传到临时存储并返回下载链接（最大 25 MB（KV 存储；超过 25 MB 请改走 QQ 发送），链接 10 分钟有效，文件保留 24 小时）。最多等待约 ${WAIT_SECONDS} 秒，未完成时返回 job_id，用 wait 查看结果或用 cancel 停止。`,
 			inputSchema: z.object({
 				session_id: SESSION_ID,
 				path: z
